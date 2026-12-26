@@ -16,8 +16,17 @@
     );
   }
 
+  function isHiddenOrDetached(entry) {
+    const el = entry.target;
+    if (!el || !el.isConnected) return true;
+    if (el.closest("[hidden], [inert]")) return true;
+    const rect = entry.boundingClientRect;
+    if (rect && rect.width === 0 && rect.height === 0) return true;
+    return false;
+  }
+
   function spoofEntry(entry) {
-    if (!entry || entry.isIntersecting || !isTurnElement(entry.target)) {
+    if (!entry || entry.isIntersecting || !isTurnElement(entry.target) || isHiddenOrDetached(entry)) {
       return entry;
     }
 
