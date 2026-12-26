@@ -1,5 +1,4 @@
 (() => {
-  // Prevent duplicate initialization if injected programmatically after already loading.
   if (window.__AICN_INITIALIZED__) return;
   window.__AICN_INITIALIZED__ = true;
 
@@ -7,11 +6,41 @@
     {
       name: "ChatGPT",
       hosts: ["chatgpt.com", "chat.openai.com"],
-      userSelector: '[data-message-author-role="user"]',
-      assistantSelector: '[data-message-author-role="assistant"]',
-      userTextSelector: ".whitespace-pre-wrap",
-      assistantTextSelector: ".markdown",
-      noiseSelectors: ["button", "svg", ".sr-only"]
+      userSelector: [
+        '[data-message-author-role="user"]',
+        '[data-turn="user"]',
+        '[data-message-role="user"]',
+        '[data-conversation-role="user"]',
+        '[data-content-search-unit-key$=":user"]',
+        '[data-chatgpt-search-unit-key$=":user"]',
+        '[data-testid="user-message"]'
+      ].join(", "),
+      assistantSelector: [
+        '[data-message-author-role="assistant"]',
+        '[data-turn="assistant"]',
+        '[data-message-role="assistant"]',
+        '[data-conversation-role="assistant"]',
+        '[data-content-search-unit-key$=":assistant"]',
+        '[data-chatgpt-search-unit-key$=":assistant"]',
+        '[data-testid="assistant-message"]',
+        '[data-turn-response="answer"]'
+      ].join(", "),
+      userTextSelector: null,
+      assistantTextSelector: null,
+      stripPrefixRegex: /^(You said|ChatGPT said):\s*/i,
+      noiseSelectors: [
+        "button",
+        "svg",
+        ".sr-only",
+        ".visually-hidden",
+        '[aria-hidden="true"]',
+        '[data-message-role="tool"]',
+        '[data-message-role="system"]',
+        '[data-message-phase="commentary"]',
+        '[data-testid^="cot-v5"]',
+        "[data-block-actions]",
+        "[data-code-block-controls]"
+      ]
     },
     {
       name: "Gemini",
@@ -20,6 +49,7 @@
       assistantSelector: "model-response",
       userTextSelector: ".query-text, .query-content",
       assistantTextSelector: "message-content",
+      stripPrefixRegex: null,
       noiseSelectors: [".cdk-visually-hidden", "model-thoughts", "mat-icon", "button", "svg"]
     },
     {
@@ -29,6 +59,7 @@
       assistantSelector: ".font-claude-response, .font-claude-message",
       userTextSelector: null,
       assistantTextSelector: null,
+      stripPrefixRegex: null,
       noiseSelectors: ["button", "svg", ".sr-only"]
     },
     {
@@ -38,6 +69,7 @@
       assistantSelector: ".prose",
       userTextSelector: null,
       assistantTextSelector: null,
+      stripPrefixRegex: null,
       noiseSelectors: ["button", "svg", ".sr-only"]
     }
   ];
@@ -305,7 +337,7 @@
     }
   `;
 
-  // --- UI Mounting (Shadow DOM) ---
+  // --- UI Mounting (Shadow DOM on <html> to avoid React body hydration conflicts) ---
   const host = document.createElement("div");
   host.id = "aicn-root";
   const shadow = host.attachShadow({ mode: "open" });
@@ -326,7 +358,6 @@
     shadow.appendChild(styleEl);
   }
 
-  // Floating toggle button
   const fab = document.createElement("button");
   fab.type = "button";
   fab.className = "aicn-fab";
@@ -339,7 +370,6 @@
   fabBadge.textContent = "0";
   fab.append(fabLabel, fabBadge);
 
-  // Slide-over panel
   const panel = document.createElement("aside");
   panel.className = "aicn-panel";
   panel.setAttribute("aria-label", "AI Chat Table Navigator");
@@ -412,9 +442,10 @@
   shadow.append(fab, panel);
 
   function mountRoot() {
-    if (!document.body) return;
+    const container = document.documentElement || document.body;
+    if (!container) return;
     if (!document.getElementById("aicn-root")) {
-      document.body.appendChild(host);
+      container.appendChild(host);
     }
   }
 
@@ -441,7 +472,11 @@
       clone.querySelectorAll(noiseSelectors.join(",")).forEach((node) => node.remove());
     }
 
-    return (clone.textContent || "").replace(/\s+/g, " ").trim();
+    let text = (clone.textContent || "").replace(/\s+/g, " ").trim();
+    if (activeConfig.stripPrefixRegex) {
+      text = text.replace(activeConfig.stripPrefixRegex, "");
+    }
+    return text;
   }
 
   function truncate(text, maxLen) {
@@ -450,8 +485,10 @@
   }
 
   function extractTurns() {
+    const scope =
+      activeConfig.name === "ChatGPT" ? document.querySelector("main") || document : document;
     const combinedSelector = `${activeConfig.userSelector}, ${activeConfig.assistantSelector}`;
-    const rawNodes = Array.from(document.querySelectorAll(combinedSelector));
+    const rawNodes = Array.from(scope.querySelectorAll(combinedSelector));
     const topLevelNodes = filterNestedElements(rawNodes);
 
     const turns = [];
@@ -474,7 +511,6 @@
         };
         turns.push(currentTurn);
       } else if (currentTurn) {
-        // Keep the first assistant block as the scroll anchor so clicking jumps to the start.
         if (!currentTurn.assistantEl) {
           currentTurn.assistantEl = node;
         }
@@ -489,7 +525,6 @@
             : chunkText;
         }
       }
-      // Assistant greetings appearing before any user prompt are intentionally skipped.
     }
 
     return turns;
@@ -518,6 +553,40 @@
       if (visibleChild) return visibleChild;
     }
     return el;
+  }
+
+  function getScrollContainer(el) {
+    let current = el ? el.parentElement : null;
+    while (current && current !== document.body && current !== document.documentElement) {
+      const style = window.getComputedStyle(current);
+      const overflowY = style.overflowY;
+      const canScroll =
+        (overflowY === "auto" || overflowY === "scroll" || overflowY === "overlay") &&
+        current.clientHeight >= 200 &&
+        current.scrollHeight > current.clientHeight + 2;
+      if (canScroll) return current;
+      current = current.parentElement;
+    }
+    return null;
+  }
+
+  function scrollElementToView(el) {
+    const scroller = getScrollContainer(el);
+    if (scroller) {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const topOffset = elRect.top - scrollerRect.top + scroller.scrollTop - 88;
+      scroller.scrollTo({
+        top: Math.max(0, topOffset),
+        behavior: "smooth"
+      });
+    } else {
+      el.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+        inline: "nearest"
+      });
+    }
   }
 
   function highlightElement(el) {
@@ -549,7 +618,6 @@
     let turn = state.turns[turnIndex];
     let targetEl = role === "user" ? turn?.userEl : turn?.assistantEl;
 
-    // Re-scan if SPA re-rendered and detached the cached DOM reference.
     if (!targetEl || !targetEl.isConnected) {
       scanConversation(true);
       turn = state.turns[turnIndex];
@@ -559,11 +627,7 @@
     if (!targetEl || !targetEl.isConnected) return;
 
     const visualTarget = getVisualTarget(targetEl);
-    visualTarget.scrollIntoView({
-      behavior: "smooth",
-      block: "center",
-      inline: "nearest"
-    });
+    scrollElementToView(visualTarget);
     highlightElement(visualTarget);
 
     state.activeKey = `${turnIndex}:${role}`;
@@ -612,12 +676,10 @@
     for (const turn of filteredTurns) {
       const tr = document.createElement("tr");
 
-      // # Column
       const numTd = document.createElement("td");
       numTd.className = "col-num";
       numTd.textContent = String(turn.turnNumber);
 
-      // Question Column
       const qTd = document.createElement("td");
       const qBtn = document.createElement("button");
       qBtn.type = "button";
@@ -631,7 +693,6 @@
       qBtn.addEventListener("click", () => jumpToTurn(turn.turnIndex, "user"));
       qTd.appendChild(qBtn);
 
-      // Response Column
       const aTd = document.createElement("td");
       const aBtn = document.createElement("button");
       aBtn.type = "button";
@@ -686,7 +747,6 @@
     state.filterText = "";
     searchInput.value = "";
     scanConversation(true);
-    // Re-scan once SPA finishes hydrating the newly opened thread.
     scheduleScan(600);
   }
 
@@ -709,6 +769,13 @@
     renderTable();
   });
 
+  // Prevent ChatGPT's global key listener from stealing focus back to the prompt box.
+  searchInput.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") {
+      event.stopPropagation();
+    }
+  });
+
   window.addEventListener("keydown", (event) => {
     if (event.altKey && event.shiftKey && event.code === "KeyT") {
       event.preventDefault();
@@ -727,7 +794,6 @@
     }
   });
 
-  // Observe chat DOM changes while ignoring mutations caused by our own UI host.
   const observer = new MutationObserver((mutations) => {
     if (window.location.href !== state.lastUrl) {
       handleUrlChange();
@@ -738,17 +804,21 @@
       (m) => m.target !== host && !host.contains(m.target)
     );
     if (relevant) {
-      scheduleScan(250);
+      scheduleScan(300);
     }
   });
 
   mountRoot();
   scanConversation(true);
 
-  if (document.body) {
-    observer.observe(document.body, { childList: true, subtree: true });
+  const observeTarget = document.body || document.documentElement;
+  if (observeTarget) {
+    observer.observe(observeTarget, {
+      childList: true,
+      subtree: true,
+      characterData: true
+    });
   }
 
-  // Fallback SPA URL check for silent route transitions.
   window.setInterval(handleUrlChange, 1000);
 })();
