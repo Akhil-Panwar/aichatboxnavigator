@@ -86,7 +86,8 @@
     lastUrl: window.location.href,
     filterText: "",
     activeKey: null,
-    scanTimer: null
+    scanTimer: null,
+    urlTimers: []
   };
 
   const STYLES = `
@@ -445,7 +446,66 @@
     }
   }
 
-  // --- DOM Extraction Helpers ---
+  // --- DOM Visibility & Extraction Helpers ---
+  function getVisualTarget(el) {
+    if (!el) return null;
+    const style = window.getComputedStyle(el);
+    const rect = el.getBoundingClientRect();
+    if (style.display === "contents" || (rect.height === 0 && el.firstElementChild)) {
+      const visibleChild = Array.from(el.children).find(
+        (child) => child.getBoundingClientRect().height > 0
+      );
+      if (visibleChild) return visibleChild;
+    }
+    return el;
+  }
+
+  function isVisibleInLayout(el) {
+    if (!el || !el.isConnected) return false;
+
+    let cur = el;
+    while (cur && cur !== document.documentElement) {
+      if (cur.hasAttribute("hidden") || cur.hasAttribute("inert")) {
+        return false;
+      }
+      const cs = window.getComputedStyle(cur);
+      if (
+        cs.display === "none" ||
+        cs.visibility === "hidden" ||
+        cs.visibility === "collapse" ||
+        cs.contentVisibility === "hidden"
+      ) {
+        return false;
+      }
+      cur = cur.parentElement;
+    }
+
+    const visualTarget = getVisualTarget(el);
+    const visualStyle = window.getComputedStyle(visualTarget);
+    if (visualStyle.display !== "contents") {
+      const rect = visualTarget.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) {
+        return false;
+      }
+    }
+
+    return true;
+  }
+
+  function getActiveScope() {
+    if (activeConfig.name !== "ChatGPT") return document;
+
+    const visibleMains = Array.from(document.querySelectorAll("main")).filter(isVisibleInLayout);
+    if (visibleMains.length === 0) return null;
+    if (visibleMains.length === 1) return visibleMains[0];
+
+    return visibleMains.reduce((best, current) => {
+      const bestRect = best.getBoundingClientRect();
+      const curRect = current.getBoundingClientRect();
+      return curRect.width * curRect.height >= bestRect.width * bestRect.height ? current : best;
+    });
+  }
+
   function filterNestedElements(elements) {
     const set = new Set(elements);
     return elements.filter((el) => {
@@ -481,10 +541,11 @@
   }
 
   function extractTurns() {
-    const scope =
-      activeConfig.name === "ChatGPT" ? document.querySelector("main") || document : document;
+    const scope = getActiveScope();
+    if (!scope) return [];
+
     const combinedSelector = `${activeConfig.userSelector}, ${activeConfig.assistantSelector}`;
-    const rawNodes = Array.from(scope.querySelectorAll(combinedSelector));
+    const rawNodes = Array.from(scope.querySelectorAll(combinedSelector)).filter(isVisibleInLayout);
     const topLevelNodes = filterNestedElements(rawNodes);
 
     const turns = [];
@@ -538,19 +599,6 @@
   }
 
   // --- Navigation & Highlight ---
-  function getVisualTarget(el) {
-    if (!el) return null;
-    const style = window.getComputedStyle(el);
-    const rect = el.getBoundingClientRect();
-    if (style.display === "contents" || (rect.height === 0 && el.firstElementChild)) {
-      const visibleChild = Array.from(el.children).find(
-        (child) => child.getBoundingClientRect().height > 0
-      );
-      if (visibleChild) return visibleChild;
-    }
-    return el;
-  }
-
   function getScrollContainer(el) {
     let current = el ? el.parentElement : null;
     while (current && current !== document.body && current !== document.documentElement) {
@@ -614,13 +662,13 @@
     let turn = state.turns[turnIndex];
     let targetEl = role === "user" ? turn?.userEl : turn?.assistantEl;
 
-    if (!targetEl || !targetEl.isConnected) {
+    if (!targetEl || !targetEl.isConnected || !isVisibleInLayout(targetEl)) {
       scanConversation(true);
       turn = state.turns[turnIndex];
       targetEl = role === "user" ? turn?.userEl : turn?.assistantEl;
     }
 
-    if (!targetEl || !targetEl.isConnected) return;
+    if (!targetEl || !targetEl.isConnected || !isVisibleInLayout(targetEl)) return;
 
     const visualTarget = getVisualTarget(targetEl);
     scrollElementToView(visualTarget);
@@ -735,15 +783,28 @@
     state.scanTimer = window.setTimeout(() => scanConversation(false), delay);
   }
 
+  function clearUrlTimers() {
+    for (const id of state.urlTimers) {
+      window.clearTimeout(id);
+    }
+    state.urlTimers = [];
+  }
+
   function handleUrlChange() {
     if (window.location.href === state.lastUrl) return;
     state.lastUrl = window.location.href;
     state.activeKey = null;
     state.lastSignature = "";
     state.filterText = "";
+    state.turns = [];
     searchInput.value = "";
-    scanConversation(true);
-    scheduleScan(600);
+    renderTable();
+
+    clearUrlTimers();
+    [150, 500, 1200].forEach((delay) => {
+      const id = window.setTimeout(() => scanConversation(false), delay);
+      state.urlTimers.push(id);
+    });
   }
 
   function setPanelOpen(open) {
@@ -781,7 +842,6 @@
     renderTable();
   });
 
-  // Prevent ChatGPT's global key listener from stealing focus back to the prompt box.
   searchInput.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") {
       event.stopPropagation();
@@ -798,6 +858,14 @@
   });
 
   window.addEventListener("popstate", handleUrlChange);
+
+  try {
+    if (window.navigation && typeof window.navigation.addEventListener === "function") {
+      window.navigation.addEventListener("navigatesuccess", handleUrlChange);
+    }
+  } catch {
+    // Ignore if Navigation API is restricted in this context.
+  }
 
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (message && message.type === "AICN_TOGGLE") {
@@ -823,14 +891,25 @@
   mountRoot();
   scanConversation(true);
 
-  const observeTarget = document.body || document.documentElement;
+  const observeTarget = document.documentElement || document.body;
   if (observeTarget) {
     observer.observe(observeTarget, {
       childList: true,
       subtree: true,
-      characterData: true
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["style", "class", "hidden", "inert"]
     });
   }
 
-  window.setInterval(handleUrlChange, 1000);
+  // Fallback watchdog: catches silent route transitions and hidden/detached turns on same-URL resets.
+  window.setInterval(() => {
+    handleUrlChange();
+    if (
+      state.turns.length > 0 &&
+      state.turns.some((t) => !t.userEl || !t.userEl.isConnected || !isVisibleInLayout(t.userEl))
+    ) {
+      scanConversation(true);
+    }
+  }, 1000);
 })();
