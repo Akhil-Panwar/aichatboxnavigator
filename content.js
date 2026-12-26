@@ -393,11 +393,7 @@
   refreshBtn.type = "button";
   refreshBtn.className = "aicn-icon-btn";
   refreshBtn.textContent = "Refresh";
-  const closeBtn = document.createElement("button");
-  closeBtn.type = "button";
-  closeBtn.className = "aicn-icon-btn";
-  closeBtn.textContent = "Close";
-  headerActions.append(refreshBtn, closeBtn);
+  headerActions.append(refreshBtn);
   header.append(titleWrap, headerActions);
 
   const searchBar = document.createElement("div");
@@ -761,8 +757,24 @@
 
   // --- Event Wiring ---
   fab.addEventListener("click", () => setPanelOpen(true));
-  closeBtn.addEventListener("click", () => setPanelOpen(false));
   refreshBtn.addEventListener("click", () => scanConversation(true));
+
+  // Close panel when clicking or tapping outside of it.
+  document.addEventListener(
+    "pointerdown",
+    (event) => {
+      if (!state.isOpen) return;
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+
+      const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+      if (path.includes(panel) || path.includes(fab) || (path.length === 0 && event.target === host)) {
+        return;
+      }
+
+      setPanelOpen(false);
+    },
+    true
+  );
 
   searchInput.addEventListener("input", (event) => {
     state.filterText = event.target.value;
